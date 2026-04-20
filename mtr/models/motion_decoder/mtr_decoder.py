@@ -29,6 +29,28 @@ class MTRDecoder(nn.Module):
         self.d_model = self.model_cfg.D_MODEL
         self.num_decoder_layers = self.model_cfg.NUM_DECODER_LAYERS
 
+        # learned exit init
+        self.enable_early_exit = self.model_cfg.get('ENABLE_EARLY_EXIT', False)
+        self.exit_threshold = self.model_cfg.get('EXIT_THRESHOLD', 0.8) 
+        self.min_exit_layer = self.model_cfg.get('MIN_EXIT_LAYER', 1)
+        self.exit_depth_weight = self.model_cfg.get('EXIT_DEPTH_WEIGHT', 0.05)
+        self.exit_use_margin_feature = self.model_cfg.get('EXIT_USE_MARGIN_FEATURE', True)
+
+        # stop head input = pooled query_content (+ optional top2 margin feature)
+        exit_in_dim = self.d_model + (1 if self.exit_use_margin_feature else 0)
+
+        if self.enable_early_exit:
+            self.exit_heads = nn.ModuleList([
+                nn.Sequential(
+                    nn.Linear(exit_in_dim, self.d_model),
+                    nn.ReLU(),
+                    nn.Linear(self.d_model, 1)
+                )
+                for _ in range(self.num_decoder_layers)
+            ])
+        else:
+            self.exit_heads = None
+
         # define the cross-attn layers
         self.in_proj_center_obj = nn.Sequential(
             nn.Linear(in_channels, self.d_model),
@@ -79,6 +101,50 @@ class MTRDecoder(nn.Module):
         )
 
         self.forward_ret_dict = {}
+
+    def _build_exit_feature(self, query_content, pred_scores=None):
+        """
+        query_content: (num_query, num_center_objects, d_model)
+        pred_scores:   (num_center_objects, num_query)
+        returns:       (num_center_objects, d_model [+1])
+        """
+        # CLS-token analogue for MTR: mean over motion queries
+        pooled = query_content.mean(dim=0)  # (num_center_objects, d_model)
+
+        if self.exit_use_margin_feature and pred_scores is not None:
+            top2 = torch.topk(pred_scores, k=min(2, pred_scores.shape[1]), dim=-1).values
+            if top2.shape[1] == 2:
+                margin = (top2[:, 0] - top2[:, 1]).unsqueeze(-1)
+            else:
+                margin = torch.zeros((pred_scores.shape[0], 1), device=pred_scores.device, dtype=pred_scores.dtype)
+            pooled = torch.cat([pooled, margin], dim=-1)
+
+        return pooled
+
+    def _compute_exit_distribution(self, exit_logits):
+        """
+        exit_logits: (num_layers_used, num_center_objects)
+        returns:     (num_layers_used, num_center_objects)
+        Sequential stop distribution. Final layer absorbs all remaining probability mass.
+        """
+        num_layers_used, num_center_objects = exit_logits.shape
+        continue_prob = exit_logits.new_ones(num_center_objects)
+        exit_dist = []
+
+        for layer_idx in range(num_layers_used):
+            if layer_idx == num_layers_used - 1:
+                # force any remaining probability mass to exit at the last produced layer
+                exit_prob = continue_prob
+            elif layer_idx < self.min_exit_layer:
+                exit_prob = continue_prob.new_zeros(continue_prob.shape)
+            else:
+                stop_prob = torch.sigmoid(exit_logits[layer_idx])   # (num_center_objects,)
+                exit_prob = continue_prob * stop_prob
+                continue_prob = continue_prob * (1.0 - stop_prob)
+
+            exit_dist.append(exit_prob)
+
+        return torch.stack(exit_dist, dim=0)  # (num_layers_used, num_center_objects)
 
     def build_dense_future_prediction_layers(self, hidden_dim, num_future_frames):
         self.obj_pos_encoding_layer = common_layers.build_mlps(
@@ -294,6 +360,11 @@ class MTRDecoder(nn.Module):
 
     def apply_transformer_decoder(self, center_objects_feature, center_objects_type, obj_feature, obj_mask, obj_pos, map_feature, map_mask, map_pos):
         layer_time_stats = []
+        # break info
+        exit_logits_list = []
+        runtime_exit_probs = []
+        exit_layer_idx = self.num_decoder_layers - 1 
+        # break info
         intention_query, intention_points = self.get_motion_query(center_objects_type)
         query_content = torch.zeros_like(intention_query)
         self.forward_ret_dict['intention_points'] = intention_points.permute(1, 0, 2)  # (num_center_objects, num_query, 2)
@@ -365,6 +436,24 @@ class MTRDecoder(nn.Module):
 
             pred_list.append([pred_scores, pred_trajs])
 
+            ###
+            # learned early-exit decision from current layer output ----
+            should_break = False
+            if self.enable_early_exit:
+                exit_feature = self._build_exit_feature(query_content, pred_scores=pred_scores)
+                exit_logits = self.exit_heads[layer_idx](exit_feature).squeeze(-1)  # (num_center_objects,)
+                exit_logits_list.append(exit_logits)
+
+                stop_prob = torch.sigmoid(exit_logits)  # used for runtime decision only
+                runtime_exit_probs.append(stop_prob)
+
+                # inference-time stopping rule
+                if (not self.training) and (layer_idx >= self.min_exit_layer) and (layer_idx < self.num_decoder_layers - 1):
+                    if torch.all(stop_prob > self.exit_threshold):
+                        exit_layer_idx = layer_idx
+                        # current pred_list already contains the stopping layer prediction
+                        should_break = True
+            # learned early exit
             ####
             #"""
             if torch.cuda.is_available():
@@ -377,6 +466,11 @@ class MTRDecoder(nn.Module):
             #"""
             ####
 
+            if should_break:
+                if torch.cuda.is_available():
+                    torch.cuda.nvtx.range_pop()
+                break
+
             # update
             pred_waypoints = pred_trajs[:, :, :, 0:2]
             dynamic_query_center = pred_trajs[:, :, -1, 0:2].contiguous().permute(1, 0, 2)  # (num_query, num_center_objects, 2)
@@ -388,7 +482,14 @@ class MTRDecoder(nn.Module):
         if self.use_place_holder:
             raise NotImplementedError
 
-        assert len(pred_list) == self.num_decoder_layers
+        #assert len(pred_list) == self.num_decoder_layers
+        assert len(pred_list) >= 1
+        #""" early exit
+        self.forward_ret_dict['num_decoder_layers_used'] = len(pred_list)
+        self.forward_ret_dict['exit_layer_idx'] = exit_layer_idx
+        self.forward_ret_dict['exit_logits'] = torch.stack(exit_logits_list, dim=0) if len(exit_logits_list) > 0 else None
+        self.forward_ret_dict['runtime_exit_probs'] = torch.stack(runtime_exit_probs, dim=0) if len(runtime_exit_probs) > 0 else None
+        #"""
         #"""
         self.forward_ret_dict['decoder_layer_time_stats'] = layer_time_stats
         self.forward_ret_dict['decoder_total_ms'] = sum(x['layer_ms'] for x in layer_time_stats)
@@ -396,6 +497,9 @@ class MTRDecoder(nn.Module):
         return pred_list
 
     def get_decoder_loss(self, tb_pre_tag=''):
+        # early exit loss
+        per_layer_object_losses = []
+
         center_gt_trajs = self.forward_ret_dict['center_gt_trajs'].cuda()
         center_gt_trajs_mask = self.forward_ret_dict['center_gt_trajs_mask'].cuda()
         center_gt_final_valid_idx = self.forward_ret_dict['center_gt_final_valid_idx'].long()
@@ -442,9 +546,18 @@ class MTRDecoder(nn.Module):
             weight_reg = self.model_cfg.LOSS_WEIGHTS.get('reg', 1.0)
             weight_vel = self.model_cfg.LOSS_WEIGHTS.get('vel', 0.2)
 
-            layer_loss = loss_reg_gmm * weight_reg + loss_reg_vel * weight_vel + loss_cls.sum(dim=-1) * weight_cls
-            layer_loss = layer_loss.mean()
+            # early exit loss
+            # per-center-object loss for learned stopping
+            per_obj_layer_loss = loss_reg_gmm * weight_reg + loss_reg_vel * weight_vel + loss_cls * weight_cls
+            per_layer_object_losses.append(per_obj_layer_loss)
+
+            # standard scalar layer loss for logging
+            layer_loss = per_obj_layer_loss.mean()
             total_loss += layer_loss
+
+            # layer_loss = loss_reg_gmm * weight_reg + loss_reg_vel * weight_vel + loss_cls.sum(dim=-1) * weight_cls
+            # layer_loss = layer_loss.mean()
+            # total_loss += layer_loss
             tb_dict[f'{tb_pre_tag}loss_layer{layer_idx}'] = layer_loss.item()
             tb_dict[f'{tb_pre_tag}loss_layer{layer_idx}_reg_gmm'] = loss_reg_gmm.mean().item() * weight_reg
             tb_dict[f'{tb_pre_tag}loss_layer{layer_idx}_reg_vel'] = loss_reg_vel.mean().item() * weight_vel
@@ -462,7 +575,25 @@ class MTRDecoder(nn.Module):
                 tb_dict.update(layer_tb_dict_ade)
                 disp_dict.update(layer_tb_dict_ade)
 
-        total_loss = total_loss / self.num_decoder_layers
+        # total_loss = total_loss / self.num_decoder_layers
+        # return total_loss, tb_dict, disp_dict
+        if self.enable_early_exit and self.forward_ret_dict.get('exit_logits', None) is not None:
+            exit_logits = self.forward_ret_dict['exit_logits']                      # (num_layers_used, num_center_objects)
+            exit_dist = self._compute_exit_distribution(exit_logits)               # (num_layers_used, num_center_objects)
+
+            layer_loss_tensor = torch.stack(per_layer_object_losses, dim=0)        # (num_layers_used, num_center_objects)
+            expected_pred_loss = (exit_dist * layer_loss_tensor).sum(dim=0).mean()
+
+            depth_ids = torch.arange(1, exit_dist.shape[0] + 1, device=exit_dist.device, dtype=exit_dist.dtype)[:, None]
+            expected_depth = (exit_dist * depth_ids).sum(dim=0).mean()
+
+            total_loss = expected_pred_loss + self.exit_depth_weight * expected_depth
+
+            tb_dict[f'{tb_pre_tag}expected_pred_loss'] = expected_pred_loss.item()
+            tb_dict[f'{tb_pre_tag}expected_depth'] = expected_depth.item()
+        else:
+            total_loss = total_loss / self.num_decoder_layers
+
         return total_loss, tb_dict, disp_dict
 
     def get_dense_future_prediction_loss(self, tb_pre_tag='', tb_dict=None, disp_dict=None):
@@ -579,6 +710,10 @@ class MTRDecoder(nn.Module):
             pred_scores, pred_trajs = self.generate_final_prediction(pred_list=pred_list, batch_dict=batch_dict)
             batch_dict['pred_scores'] = pred_scores
             batch_dict['pred_trajs'] = pred_trajs
+            # early exit
+            batch_dict['num_decoder_layers_used'] = self.forward_ret_dict.get('num_decoder_layers_used', None)
+            batch_dict['exit_layer_idx'] = self.forward_ret_dict.get('exit_layer_idx', None)
+            batch_dict['runtime_exit_probs'] = self.forward_ret_dict.get('runtime_exit_probs', None)
             #"""
             batch_dict['decoder_layer_time_stats'] = self.forward_ret_dict.get('decoder_layer_time_stats', None)
             batch_dict['decoder_total_ms'] = self.forward_ret_dict.get('decoder_total_ms', None)
