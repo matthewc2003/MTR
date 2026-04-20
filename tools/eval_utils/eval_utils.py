@@ -42,6 +42,12 @@ def eval_one_epoch(cfg, model, dataloader, epoch_id, logger, dist_test=False, sa
     for i, batch_dict in enumerate(dataloader):
         with torch.no_grad():
             batch_pred_dicts = model(batch_dict)
+            #"""
+            layer_times = batch_predict_times.get('decoder_layer_times_stats', None)
+            decoder_total_ms = batch_predicts_times.get('decoder_total_ms', None)
+            if layer_times is not None and cfg.LOCAL_RANK == 0:
+                logger.info(f'decoder_total_ms={decoder_total_ms:.3f}, decoder_layer_time_stats={layer_times}')
+            #"""
             final_pred_dicts = dataset.generate_prediction_dicts(batch_pred_dicts, output_path=final_output_dir if save_to_file else None)
             pred_dicts += final_pred_dicts
 

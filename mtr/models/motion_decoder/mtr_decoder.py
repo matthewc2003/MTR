@@ -4,6 +4,7 @@
 # All Rights Reserved
 
 
+import time
 import copy
 import pickle
 import torch
@@ -292,6 +293,7 @@ class MTRDecoder(nn.Module):
         return sorted_idxs.int(), base_map_idxs
 
     def apply_transformer_decoder(self, center_objects_feature, center_objects_type, obj_feature, obj_mask, obj_pos, map_feature, map_mask, map_pos):
+        layer_time_stats = []
         intention_query, intention_points = self.get_motion_query(center_objects_type)
         query_content = torch.zeros_like(intention_query)
         self.forward_ret_dict['intention_points'] = intention_points.permute(1, 0, 2)  # (num_center_objects, num_query, 2)
@@ -307,6 +309,13 @@ class MTRDecoder(nn.Module):
 
         pred_list = []
         for layer_idx in range(self.num_decoder_layers):
+            #"""
+            torch.cuda.nvtx.range_push(f"decoder_layer_{layer_idx}")
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            layer_t0 = time.perf_counter()
+            #"""
+
             # query object feature
             obj_query_feature = self.apply_cross_attention(
                 kv_feature=obj_feature, kv_mask=obj_mask, kv_pos=obj_pos,
@@ -356,14 +365,34 @@ class MTRDecoder(nn.Module):
 
             pred_list.append([pred_scores, pred_trajs])
 
+            ####
+            #"""
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            layer_ms = (time.perf_counter() - layer_t0) * 1000.0
+            layer_time_stats.append({
+                'layer_idx': layer_idx,
+                'layer_ms' : layer_ms
+            })
+            #"""
+            ####
+
             # update
             pred_waypoints = pred_trajs[:, :, :, 0:2]
             dynamic_query_center = pred_trajs[:, :, -1, 0:2].contiguous().permute(1, 0, 2)  # (num_query, num_center_objects, 2)
+            
+            #"""
+            torch.cuda.nvtx.range_pop()
+            #"""
 
         if self.use_place_holder:
             raise NotImplementedError
 
         assert len(pred_list) == self.num_decoder_layers
+        #"""
+        self.forward_ret_dict['decoder_layer_time_stats'] = layer_time_stats
+        self.forward_ret_dict['decoder_total_ms'] = sum(x['layer_ms'] for x in layer_time_stats)
+        #"""
         return pred_list
 
     def get_decoder_loss(self, tb_pre_tag=''):
@@ -528,6 +557,11 @@ class MTRDecoder(nn.Module):
             obj_feature=obj_feature, obj_mask=obj_mask, obj_pos=obj_pos
         )
         # decoder layers
+
+        #"""
+        torch.cuda.nvtx.range_push("apply_transformer_decoder")
+        #"""
+
         pred_list = self.apply_transformer_decoder(
             center_objects_feature=center_objects_feature,
             center_objects_type=input_dict['center_objects_type'],
@@ -535,12 +569,20 @@ class MTRDecoder(nn.Module):
             map_feature=map_feature, map_mask=map_mask, map_pos=map_pos
         )
 
+        #"""
+        torch.cuda.nvtx.range_pop()
+        #""
+
         self.forward_ret_dict['pred_list'] = pred_list
 
         if not self.training:
             pred_scores, pred_trajs = self.generate_final_prediction(pred_list=pred_list, batch_dict=batch_dict)
             batch_dict['pred_scores'] = pred_scores
             batch_dict['pred_trajs'] = pred_trajs
+            #"""
+            batch_dict['decoder_layer_time_stats'] = self.forward_ret_dict.get('decoder_layer_time_stats', None)
+            batch_dict['decoder_total_ms'] = self.forward_ret_dict.get('decoder_total_ms', None)
+            #"""
 
         else:
             self.forward_ret_dict['center_gt_trajs'] = input_dict['center_gt_trajs']
