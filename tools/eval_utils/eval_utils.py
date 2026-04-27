@@ -3,6 +3,7 @@
 # Written by Shaoshuai Shi 
 # All Rights Reserved
 
+import os
 import pickle
 import time
 
@@ -43,8 +44,8 @@ def eval_one_epoch(cfg, model, dataloader, epoch_id, logger, dist_test=False, sa
         with torch.no_grad():
             batch_pred_dicts = model(batch_dict)
             #"""
-            layer_times = batch_predict_times.get('decoder_layer_times_stats', None)
-            decoder_total_ms = batch_predicts_times.get('decoder_total_ms', None)
+            layer_times = batch_pred_dicts.get('decoder_layer_time_stats', None)
+            decoder_total_ms = batch_pred_dicts.get('decoder_total_ms', None)
             if layer_times is not None and cfg.LOCAL_RANK == 0:
                 logger.info(f'decoder_total_ms={decoder_total_ms:.3f}, decoder_layer_time_stats={layer_times}')
             #"""
@@ -69,6 +70,8 @@ def eval_one_epoch(cfg, model, dataloader, epoch_id, logger, dist_test=False, sa
     if dist_test:
         logger.info(f'Total number of samples before merging from multiple GPUs: {len(pred_dicts)}')
         pred_dicts = common_utils.merge_results_dist(pred_dicts, len(dataset), tmpdir=result_dir / 'tmpdir')
+        if cfg.LOCAL_RANK != 0:
+            return {}
         logger.info(f'Total number of samples after merging from multiple GPUs (removing duplicate): {len(pred_dicts)}')
 
     logger.info('*************** Performance of EPOCH %s *****************' % epoch_id)
@@ -80,12 +83,24 @@ def eval_one_epoch(cfg, model, dataloader, epoch_id, logger, dist_test=False, sa
 
     ret_dict = {}
 
+    # with open(result_dir / 'result.pkl', 'wb') as f:
+    #     pickle.dump(pred_dicts, f)
+
+    # result_str, result_dict = dataset.evaluation(
+    #     pred_dicts,
+    #     output_path=final_output_dir, 
+    # )
     with open(result_dir / 'result.pkl', 'wb') as f:
         pickle.dump(pred_dicts, f)
 
+    if os.environ.get("MTR_SKIP_WAYMO_EVAL", "0") == "1":
+        logger.info(f"Saved predictions to {result_dir / 'result.pkl'}")
+        logger.info("Skipping Waymo TensorFlow evaluation. Run waymo_eval.py from the Waymo/TensorFlow venv.")
+        return ret_dict
+
     result_str, result_dict = dataset.evaluation(
         pred_dicts,
-        output_path=final_output_dir, 
+        output_path=final_output_dir,
     )
 
     logger.info(result_str)

@@ -3,12 +3,22 @@
 # Written by Shaoshuai Shi 
 # All Rights Reserved
 
-
+import sys
 import numpy as np
 import tensorflow as tf
 import os
 
 from google.protobuf import text_format
+
+try:
+    import numpy.core
+    import numpy.core.multiarray
+    import numpy.core.numeric
+    sys.modules["numpy._core"] = numpy.core
+    sys.modules["numpy._core.multiarray"] = numpy.core.multiarray
+    sys.modules["numpy._core.numeric"] = numpy.core.numeric
+except Exception:
+    pass
 
 all_gpus = tf.config.experimental.list_physical_devices('GPU')
 if all_gpus:
