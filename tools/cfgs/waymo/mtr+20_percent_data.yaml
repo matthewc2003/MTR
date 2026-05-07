@@ -79,6 +79,13 @@ MODEL:
 
         NMS_DIST_THRESH: 2.5
 
+        #early exit params
+        ENABLE_EARLY_EXIT: True
+        #EXIT_THRESHOLD: 0.8
+        MIN_EXIT_LAYER: 1
+        EXIT_DEPTH_WEIGHT: 10
+        EXIT_USE_MARGIN_FEATURE: True
+
 
 OPTIMIZATION:
     BATCH_SIZE_PER_GPU: 10

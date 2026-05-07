@@ -31,7 +31,7 @@ class MTRDecoder(nn.Module):
 
         # learned exit init
         self.enable_early_exit = self.model_cfg.get('ENABLE_EARLY_EXIT', False)
-        self.exit_threshold = self.model_cfg.get('EXIT_THRESHOLD', 0.8) 
+        # self.exit_threshold = self.model_cfg.get('EXIT_THRESHOLD', 0.8) 
         self.min_exit_layer = self.model_cfg.get('MIN_EXIT_LAYER', 1)
         self.exit_depth_weight = self.model_cfg.get('EXIT_DEPTH_WEIGHT', 0.05)
         self.exit_use_margin_feature = self.model_cfg.get('EXIT_USE_MARGIN_FEATURE', True)
@@ -40,6 +40,12 @@ class MTRDecoder(nn.Module):
         exit_in_dim = self.d_model + (1 if self.exit_use_margin_feature else 0)
 
         if self.enable_early_exit:
+            print(
+            f'[MTRDecoder] Early exit ENABLED: '
+            f'min_exit_layer={self.min_exit_layer}, '
+            f'depth_weight={self.exit_depth_weight}, '
+            f'use_margin={self.exit_use_margin_feature}'
+        )
             self.exit_heads = nn.ModuleList([
                 nn.Sequential(
                     nn.Linear(exit_in_dim, self.d_model),
@@ -361,9 +367,11 @@ class MTRDecoder(nn.Module):
     def apply_transformer_decoder(self, center_objects_feature, center_objects_type, obj_feature, obj_mask, obj_pos, map_feature, map_mask, map_pos):
         layer_time_stats = []
         # break info
+        exit_continue_stats = []
         exit_logits_list = []
         runtime_exit_probs = []
-        exit_layer_idx = self.num_decoder_layers - 1 
+        exit_layer_idx = self.num_decoder_layers - 1
+        continue_prob = None 
         # break info
         intention_query, intention_points = self.get_motion_query(center_objects_type)
         query_content = torch.zeros_like(intention_query)
@@ -447,12 +455,38 @@ class MTRDecoder(nn.Module):
                 stop_prob = torch.sigmoid(exit_logits)  # used for runtime decision only
                 runtime_exit_probs.append(stop_prob)
 
-                # inference-time stopping rule
-                if (not self.training) and (layer_idx >= self.min_exit_layer) and (layer_idx < self.num_decoder_layers - 1):
-                    if torch.all(stop_prob > self.exit_threshold):
-                        exit_layer_idx = layer_idx
-                        # current pred_list already contains the stopping layer prediction
-                        should_break = True
+                # # inference-time stopping rule
+                # if (not self.training) and (layer_idx >= self.min_exit_layer) and (layer_idx < self.num_decoder_layers - 1):
+                #     # hard stop rule - threshold heuristic
+                #     if torch.all(stop_prob > self.exit_threshold):
+                #         exit_layer_idx = layer_idx
+                #         # current pred_list already contains the stopping layer prediction
+                #         should_break = True
+                if not self.training:
+                    if continue_prob is None:
+                        continue_prob = torch.ones_like(stop_prob)
+
+                    if layer_idx < self.min_exit_layer:
+                        exit_prob = torch.zeros_like(stop_prob)
+                        next_continue_prob = continue_prob
+                    elif layer_idx == self.num_decoder_layers - 1:
+                        exit_prob = continue_prob
+                        next_continue_prob = torch.zeros_like(continue_prob)
+                    else:
+                        exit_prob = continue_prob * stop_prob
+                        next_continue_prob = continue_prob * (1.0 - stop_prob)
+
+                        # exit when learned probability of stopping now beats continuing deeper
+                        if exit_prob.mean() >= next_continue_prob.mean():
+                            exit_layer_idx = layer_idx
+                            should_break = True
+                    exit_continue_stats.append({
+                        'layer_idx': layer_idx,
+                        'stop_prob_mean': stop_prob.mean().item(),
+                        'exit_prob_mean': exit_prob.mean().item(),
+                        'continue_prob_mean': next_continue_prob.mean().item()
+                    })
+                    continue_prob = next_continue_prob
             # learned early exit
             ####
             #"""
@@ -493,6 +527,7 @@ class MTRDecoder(nn.Module):
         #"""
         self.forward_ret_dict['decoder_layer_time_stats'] = layer_time_stats
         self.forward_ret_dict['decoder_total_ms'] = sum(x['layer_ms'] for x in layer_time_stats)
+        self.forward_ret_dict['exit_continue_stats'] = exit_continue_stats
         #"""
         return pred_list
 
@@ -714,6 +749,7 @@ class MTRDecoder(nn.Module):
             batch_dict['num_decoder_layers_used'] = self.forward_ret_dict.get('num_decoder_layers_used', None)
             batch_dict['exit_layer_idx'] = self.forward_ret_dict.get('exit_layer_idx', None)
             batch_dict['runtime_exit_probs'] = self.forward_ret_dict.get('runtime_exit_probs', None)
+            batch_dict['exit_continue_stats'] = self.forward_ret_dict.get('exit_continue_stats', None)
             #"""
             batch_dict['decoder_layer_time_stats'] = self.forward_ret_dict.get('decoder_layer_time_stats', None)
             batch_dict['decoder_total_ms'] = self.forward_ret_dict.get('decoder_total_ms', None)
