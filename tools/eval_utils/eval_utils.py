@@ -46,8 +46,9 @@ def eval_one_epoch(cfg, model, dataloader, epoch_id, logger, dist_test=False, sa
             #"""
             layer_times = batch_pred_dicts.get('decoder_layer_time_stats', None)
             decoder_total_ms = batch_pred_dicts.get('decoder_total_ms', None)
+            exit_continue_stats = batch_pred_dicts.get('exit_continue_stats', None)
             if layer_times is not None and cfg.LOCAL_RANK == 0:
-                logger.info(f'decoder_total_ms={decoder_total_ms:.3f}, decoder_layer_time_stats={layer_times}')
+                logger.info(f'decoder_total_ms={decoder_total_ms:.3f}, decoder_layer_time_stats={layer_times}, exit_continue_stats={exit_continue_stats}')
             #"""
             final_pred_dicts = dataset.generate_prediction_dicts(batch_pred_dicts, output_path=final_output_dir if save_to_file else None)
             pred_dicts += final_pred_dicts

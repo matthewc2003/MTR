@@ -10,6 +10,7 @@ import glob
 import os
 from pathlib import Path
 import math
+import wandb
 
 import torch
 import torch.nn as nn
@@ -155,6 +156,27 @@ def main():
         os.system('cp %s %s' % (args.cfg_file, output_dir))
     tb_log = SummaryWriter(log_dir=str(output_dir / 'tensorboard')) if cfg.LOCAL_RANK == 0 else None
 
+    use_wandb = os.environ.get("USE_WANDB", "0") == "1"
+
+    if cfg.LOCAL_RANK == 0 and use_wandb:
+        wandb.init(
+            project=os.environ.get("WANDB_PROJECT", "mtr-early-exit"),
+            name=os.environ.get("WANDB_NAME", args.extra_tag),
+            config={
+                "cfg_file": args.cfg_file,
+                "extra_tag": args.extra_tag,
+                "batch_size": args.batch_size,
+                "epochs": args.epochs,
+                "lr": cfg.OPTIMIZATION.LR,
+                "weight_decay": cfg.OPTIMIZATION.WEIGHT_DECAY,
+                "num_decoder_layers": cfg.MODEL.MOTION_DECODER.NUM_DECODER_LAYERS,
+                "enable_early_exit": cfg.MODEL.MOTION_DECODER.get("ENABLE_EARLY_EXIT", False),
+                "min_exit_layer": cfg.MODEL.MOTION_DECODER.get("MIN_EXIT_LAYER", None),
+                "exit_depth_weight": cfg.MODEL.MOTION_DECODER.get("EXIT_DEPTH_WEIGHT", None),
+                "exit_use_margin_feature": cfg.MODEL.MOTION_DECODER.get("EXIT_USE_MARGIN_FEATURE", None),
+            }
+        )
+
     train_set, train_loader, train_sampler = build_dataloader(
         dataset_cfg=cfg.DATA_CONFIG,
         batch_size=args.batch_size,
@@ -170,6 +192,16 @@ def main():
     if not args.without_sync_bn:
         model = torch.nn.SyncBatchNorm.convert_sync_batchnorm(model)
     model.cuda()
+
+    # freeze weights
+    for name, param in model.named_parameters():
+        if 'exit_heads' in name:
+            param.requires_grad = True
+        else:
+            param.requires_grad = False
+
+    trainable = [n for n, p in model.named_parameters() if p.requires_grad]
+    logger.info(f"Trainable params: {trainable}")
 
     optimizer = build_optimizer(model, cfg.OPTIMIZATION)
 

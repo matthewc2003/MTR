@@ -90,6 +90,21 @@ def train_one_epoch(model, optimizer, train_loader, accumulated_iter, optim_cfg,
                     for key, val in model.named_parameters():
                         key = key.replace('.', '/')
                         tb_log.add_scalar('train_grad/' + key, val.grad.abs().max().item(), accumulated_iter)
+            
+            try:
+                import wandb
+                if wandb.run is not None:
+                    wandb.log(
+                        {
+                            "train/lr": cur_lr,
+                            "train/total_norm": float(total_norm),
+                            **{f"train/{k}": v for k, v in tb_dict.items()},
+                            **{f"train/{k}": v for k, v in disp_dict.items() if isinstance(v, (int, float))}
+                        },
+                        step=accumulated_iter
+                    )
+            except ImportError:
+                pass
 
             time_past_this_epoch = pbar.format_dict['elapsed']
             if time_past_this_epoch // ckpt_save_time_interval >= ckpt_save_cnt:
